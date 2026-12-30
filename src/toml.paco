@@ -255,7 +255,7 @@ pub struct Error {
 ///
 /// A value under more than 64 tables and arrays is an error.
 pub fn parse(text: &string) -> Result<Table, Error> {
-    let mut parser = Parser { text: text.as_bytes(), pos: 0, depth: 0 };
+    let mut parser = Parser { text: text.to_bytes(), pos: 0, depth: 0 };
     let mut root = new_table(Origin::Header);
     let mut section: Vec<string> = Vec::new();
     while parser.next_line()? {
@@ -744,11 +744,10 @@ struct Parser {
         if text == "false" {
             return Ok(Value::Bool(false));
         }
-        let bytes = text.as_bytes();
-        if is_datetime(&bytes) {
+        if is_datetime(text.as_bytes()) {
             return Ok(Value::Datetime(text));
         }
-        match read_number(&bytes) {
+        match read_number(text.as_bytes()) {
             Number::Int(n) => Ok(Value::Int(n)),
             Number::Float(x) => Ok(Value::Float(x)),
             Number::TooLarge => Err(self.error_at(start, "`" + text + "` does not fit in a 64-bit number")),
@@ -1327,12 +1326,12 @@ fn write_string(out: &mut StringBuf, text: &string) {
     for i in 0..bytes.len() {
         let byte = bytes[i];
         if byte < 32 || byte == 34 || byte == 92 || byte == 127 {
-            push_slice(out, &bytes, start, i);
+            push_slice(out, bytes, start, i);
             out.push_str(escaped(byte));
             start = i + 1;
         }
     }
-    push_slice(out, &bytes, start, bytes.len());
+    push_slice(out, bytes, start, bytes.len());
     out.push('"');
 }
 
