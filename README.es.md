@@ -12,8 +12,10 @@ Añádela a tu `paco.mod` y ejecuta `paco get`:
 
 ```toml
 [dependencies]
-"github.com/pacolang/toml" = "<versión>"
+"github.com/pacolang/toml" = "v0.1.0-rc.1"
 ```
+
+Una versión que termina en `-rc.N` es una release candidate. La versión final sale cuando no haya errores conocidos en ella.
 
 ## Uso
 
