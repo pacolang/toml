@@ -12,8 +12,10 @@ List it in your `paco.mod` and run `paco get`:
 
 ```toml
 [dependencies]
-"github.com/pacolang/toml" = "<version>"
+"github.com/pacolang/toml" = "v0.1.0-rc.1"
 ```
+
+A version that ends in `-rc.N` is a release candidate. The final version comes when no bug is known in it.
 
 ## Usage
 
