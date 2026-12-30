@@ -1,0 +1,1367 @@
+module toml;
+
+use stdlib::string;
+
+/// How deep a value may be before `parse` gives up, counting each key that
+/// leads to it and each array around it. The parser, `eq`,
+/// `clone` and `to_string` call themselves once per level, so this bounds the
+/// stack they use.
+const MAX_DEPTH: i64 = 64;
+
+/// Any TOML value.
+pub enum Value {
+    String(string),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    /// A date, a time or both, as the file writes it. `parse` checks that it
+    /// is one, so a day such as `2026-02-30` is an error.
+    Datetime(string),
+    Array(Vec<Value>),
+    Table(Table),
+
+    pub fn as_string(&self) -> Option<&string> {
+        match self {
+            Value::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            Value::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// `None` for an `Int`: TOML keeps `1` and `1.0` apart.
+    pub fn as_float(&self) -> Option<f64> {
+        match self {
+            Value::Float(x) => Some(*x),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&Vec<Value>> {
+        match self {
+            Value::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    pub fn as_table(&self) -> Option<&Table> {
+        match self {
+            Value::Table(table) => Some(table),
+            _ => None,
+        }
+    }
+
+    /// The value under `key`; `None` when there is none or this is not a
+    /// table.
+    pub fn get(&self, key: &string) -> Option<&Value> {
+        match self {
+            Value::Table(table) => table.get(key),
+            _ => None,
+        }
+    }
+
+    /// Whether both hold the same value. The order of a table's keys does
+    /// not count, and an `Int` never equals a `Float`.
+    pub fn eq(&self, other: &Value) -> bool {
+        match self {
+            Value::String(a) => match other {
+                Value::String(b) => *a == *b,
+                _ => false,
+            },
+            Value::Int(a) => match other {
+                Value::Int(b) => *a == *b,
+                _ => false,
+            },
+            Value::Float(a) => match other {
+                Value::Float(b) => *a == *b,
+                _ => false,
+            },
+            Value::Bool(a) => match other {
+                Value::Bool(b) => *a == *b,
+                _ => false,
+            },
+            Value::Datetime(a) => match other {
+                Value::Datetime(b) => *a == *b,
+                _ => false,
+            },
+            Value::Array(a) => match other {
+                Value::Array(b) => arrays_equal(a, b),
+                _ => false,
+            },
+            Value::Table(a) => match other {
+                Value::Table(b) => a.eq(b),
+                _ => false,
+            },
+        }
+    }
+
+    pub fn clone(&self) -> Value {
+        match self {
+            Value::String(s) => Value::String(s.clone()),
+            Value::Int(n) => Value::Int(*n),
+            Value::Float(x) => Value::Float(*x),
+            Value::Bool(b) => Value::Bool(*b),
+            Value::Datetime(s) => Value::Datetime(s.clone()),
+            Value::Array(items) => {
+                let mut copy: Vec<Value> = Vec::new();
+                for item in items {
+                    copy.push(item.clone());
+                }
+                Value::Array(copy)
+            }
+            Value::Table(table) => Value::Table(table.clone()),
+        }
+    }
+}
+
+fn arrays_equal(a: &Vec<Value>, b: &Vec<Value>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if !a[i].eq(&b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub struct Entry {
+    pub key: string,
+    pub value: Value,
+}
+
+/// What made a table, which decides what a later line may add to it.
+#[derive(Copy)]
+enum Origin {
+    /// `[a.b]` made `a`. Its own header may still come.
+    Implied,
+    /// Its own `[a]` or `[[a]]` header.
+    Header,
+    /// `a.b = 1` made `a`. More dotted keys may add to it.
+    Dotted,
+    /// `a = { }`, or `Table::new`. Nothing may add to it.
+    Closed,
+}
+
+/// The entries of a table, in the order they were written or inserted.
+pub struct Table {
+    entries: Vec<Entry>,
+    index: Map<string, i64>,
+    origin: Origin,
+
+    pub fn new() -> Table {
+        new_table(Origin::Closed)
+    }
+
+    pub fn len(&self) -> i64 {
+        self.entries.len()
+    }
+
+    /// The entries in order: `for entry in table.entries()`.
+    pub fn entries(&self) -> &Vec<Entry> {
+        &self.entries
+    }
+
+    pub fn get(&self, key: &string) -> Option<&Value> {
+        match self.index.get(key) {
+            Some(i) => Some(&self.entries[*i].value),
+            None => None,
+        }
+    }
+
+    /// Puts `value` under `key`. A key that is already there keeps its place
+    /// and gets the new value.
+    pub fn insert(&mut self, key: string, value: Value) {
+        let at = match self.index.get(&key) {
+            Some(i) => *i,
+            None => -1,
+        };
+        if at >= 0 {
+            self.entries[at].value = value;
+            return;
+        }
+        self.index.insert(key.clone(), self.entries.len());
+        self.entries.push(Entry { key: key, value: value });
+    }
+
+    /// Whether both have the same keys with the same values, in any order.
+    pub fn eq(&self, other: &Table) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        for entry in &self.entries {
+            let same = match other.get(&entry.key) {
+                Some(value) => entry.value.eq(value),
+                None => false,
+            };
+            if !same {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn clone(&self) -> Table {
+        let mut copy = Table::new();
+        for entry in &self.entries {
+            copy.insert(entry.key.clone(), entry.value.clone());
+        }
+        copy
+    }
+
+    /// The table as a TOML file. Keys keep their order, except that a table
+    /// inside this one comes after the plain values, since a `[header]` ends
+    /// the entries before it. Comments are not part of a `Table`, so a file
+    /// that is read and written back loses them.
+    pub fn to_string(&self) -> string {
+        let mut out = StringBuf::new();
+        write_table(&mut out, &self, &"");
+        out.to_string()
+    }
+}
+
+fn new_table(origin: Origin) -> Table {
+    Table { entries: Vec::new(), index: Map::new(), origin: origin }
+}
+
+/// Where a text stops being TOML, and why.
+pub struct Error {
+    /// The line, counted from 1.
+    pub line: i64,
+    /// The character within the line, counted from 1.
+    pub column: i64,
+    pub message: string,
+
+    /// `<line>:<column>: <message>`.
+    pub fn display(&self) -> string {
+        self.line.display() + ":" + self.column.display() + ": " + self.message
+    }
+}
+
+/// Reads a TOML 1.0 file.
+///
+/// A value under more than 64 tables and arrays is an error.
+pub fn parse(text: &string) -> Result<Table, Error> {
+    let mut parser = Parser { text: text.as_bytes(), pos: 0, depth: 0 };
+    let mut root = new_table(Origin::Header);
+    let mut section: Vec<string> = Vec::new();
+    while parser.next_line()? {
+        if parser.at('[') {
+            section = parser.header(&mut root)?;
+            parser.depth = section.len();
+        } else {
+            let start = parser.pos;
+            let path = parser.key_path()?;
+            let value = parser.assigned(path.len())?;
+            let added = add_to_section(&mut root, &section, 0, &path, value);
+            parser.accept(added, start, &path)?;
+        }
+        parser.end_line()?;
+    }
+    Ok(root)
+}
+
+/// What keeps a key or a header from being added.
+enum Clash {
+    /// The key at this place in the path already has a value.
+    Taken(i64),
+    /// The key at this place names something that can't be extended.
+    Fixed(i64),
+}
+
+/// Adds `path = value` to the table that the header `section` opened.
+fn add_to_section(table: &mut Table, section: &Vec<string>, at: i64, path: &Vec<string>, value: Value) -> Result<(), Clash> {
+    if at == section.len() {
+        return add(table, path, 0, value);
+    }
+    match child(table, &section[at]) {
+        Some(inner) => add_to_section(inner, section, at + 1, path, value),
+        None => panic("toml: a section without its table"),
+    }
+}
+
+/// The table under `key`: the value itself, or the last element of an array
+/// that `[[key]]` headers built.
+fn child(table: &mut Table, key: &string) -> Option<&mut Table> {
+    let at = match table.index.get(key) {
+        Some(i) => *i,
+        None => return None,
+    };
+    match &mut table.entries[at].value {
+        Value::Table(inner) => Some(inner),
+        Value::Array(items) => last_table(items),
+        _ => None,
+    }
+}
+
+fn last_table(items: &mut Vec<Value>) -> Option<&mut Table> {
+    let last = items.len() - 1;
+    if last < 0 {
+        return None;
+    }
+    match &mut items[last] {
+        Value::Table(inner) => Some(inner),
+        _ => None,
+    }
+}
+
+/// Adds the value of a dotted key, making the tables on its way.
+fn add(table: &mut Table, path: &Vec<string>, at: i64, value: Value) -> Result<(), Clash> {
+    let key = &path[at];
+    let exists = table.index.contains_key(key);
+    if at == path.len() - 1 {
+        if exists {
+            return Err(Clash::Taken(at));
+        }
+        table.insert(key.clone(), value);
+        return Ok(());
+    }
+    if !exists {
+        table.insert(key.clone(), Value::Table(new_table(Origin::Dotted)));
+    }
+    match child(table, key) {
+        Some(inner) => match inner.origin {
+            Origin::Dotted => add(inner, path, at + 1, value),
+            _ => Err(Clash::Fixed(at)),
+        },
+        None => Err(Clash::Fixed(at)),
+    }
+}
+
+/// Opens the table `[path]`, or adds one to the array `[[path]]`.
+fn open(table: &mut Table, path: &Vec<string>, at: i64, element: bool) -> Result<(), Clash> {
+    let key = &path[at];
+    let last = at == path.len() - 1;
+    if !table.index.contains_key(key) {
+        if last && element {
+            let mut items: Vec<Value> = Vec::new();
+            items.push(Value::Table(new_table(Origin::Header)));
+            table.insert(key.clone(), Value::Array(items));
+            return Ok(());
+        }
+        let origin = if last { Origin::Header } else { Origin::Implied };
+        table.insert(key.clone(), Value::Table(new_table(origin)));
+        if last {
+            return Ok(());
+        }
+    } else if last {
+        return reopen(table, key, at, element);
+    }
+    match child(table, key) {
+        Some(inner) => match inner.origin {
+            Origin::Closed => Err(Clash::Fixed(at)),
+            _ => open(inner, path, at + 1, element),
+        },
+        None => Err(Clash::Fixed(at)),
+    }
+}
+
+/// `open` for a last key that already has a value.
+fn reopen(table: &mut Table, key: &string, at: i64, element: bool) -> Result<(), Clash> {
+    let i = match table.index.get(key) {
+        Some(i) => *i,
+        None => return Err(Clash::Taken(at)),
+    };
+    match &mut table.entries[i].value {
+        Value::Table(inner) => match inner.origin {
+            Origin::Implied => {
+                if element {
+                    return Err(Clash::Taken(at));
+                }
+                inner.origin = Origin::Header;
+                Ok(())
+            }
+            _ => Err(Clash::Taken(at)),
+        },
+        Value::Array(items) => {
+            let built_by_headers = match last_table(items) {
+                Some(inner) => match inner.origin {
+                    Origin::Header => true,
+                    _ => false,
+                },
+                None => false,
+            };
+            if !element || !built_by_headers {
+                return Err(Clash::Taken(at));
+            }
+            items.push(Value::Table(new_table(Origin::Header)));
+            Ok(())
+        }
+        _ => Err(Clash::Taken(at)),
+    }
+}
+
+struct Parser {
+    text: []u8,
+    pos: i64,
+    depth: i64,
+
+    /// The byte at the position as a character. A byte that is not ASCII
+    /// becomes some character from U+0080 to U+00FF, which no rule matches.
+    fn peek(&self) -> Option<char> {
+        if self.pos < self.text.len() {
+            Some(self.text[self.pos] as char)
+        } else {
+            None
+        }
+    }
+
+    fn at(&self, wanted: char) -> bool {
+        match self.peek() {
+            Some(c) => c == wanted,
+            None => false,
+        }
+    }
+
+    /// Steps over `wanted` when it comes next.
+    fn eat(&mut self, wanted: char) -> bool {
+        let found = self.at(wanted);
+        if found {
+            self.pos += 1;
+        }
+        found
+    }
+
+    /// Steps over `word` when it comes next.
+    fn eat_word(&mut self, word: string) -> bool {
+        let letters = word.as_bytes();
+        if self.pos + letters.len() > self.text.len() {
+            return false;
+        }
+        for i in 0..letters.len() {
+            if self.text[self.pos + i] != letters[i] {
+                return false;
+            }
+        }
+        self.pos += letters.len();
+        true
+    }
+
+    fn skip_space(&mut self) {
+        while self.at(' ') || self.at('\t') {
+            self.pos += 1;
+        }
+    }
+
+    /// Steps over `\n` or `\r\n` when one comes next.
+    fn eat_newline(&mut self) -> bool {
+        self.eat('\n') || self.eat_word("\r\n")
+    }
+
+    fn slice(&self, start: i64, end: i64) -> string {
+        match string_from_bytes(&self.text, start, end) {
+            Some(text) => text,
+            None => panic("json: a slice cuts a character"),
+        }
+    }
+
+    fn error_at(&self, pos: i64, message: string) -> Error {
+        let mut line = 1;
+        let mut column = 1;
+        for i in 0..pos {
+            let byte = self.text[i];
+            if byte == 10 {
+                line += 1;
+                column = 1;
+            } else if byte < 128 || byte >= 192 {
+                column += 1;
+            }
+        }
+        Error { line: line, column: column, message: message }
+    }
+
+    fn unexpected(&self, wanted: string) -> Error {
+        self.error_at(self.pos, "expected " + wanted + ", found " + self.found())
+    }
+
+    /// What is at the position, for an error message.
+    fn found(&self) -> string {
+        if self.pos >= self.text.len() {
+            return "the end of the text";
+        }
+        let mut end = self.pos + 1;
+        while end < self.text.len() && self.text[end] >= 128 && self.text[end] < 192 {
+            end += 1;
+        }
+        if self.text[self.pos] == 10 || self.text[self.pos] == 13 {
+            return "the end of the line";
+        }
+        if self.text[self.pos] < 32 {
+            return "a control character";
+        }
+        "`" + self.slice(self.pos, end) + "`"
+    }
+
+    /// Turns the clash that adding `path` met into an error at `start`.
+    fn accept(&self, added: Result<(), Clash>, start: i64, path: &Vec<string>) -> Result<(), Error> {
+        match added {
+            Ok(_) => Ok(()),
+            Err(clash) => match clash {
+                Clash::Taken(at) => Err(self.error_at(start, "`" + path_text(path, at) + "` is already defined")),
+                Clash::Fixed(at) => {
+                    let name = path_text(path, at);
+                    Err(self.error_at(start, "`" + name + "` is already defined, and nothing can be added to it here"))
+                }
+            },
+        }
+    }
+
+    /// Goes to the next line with something on it. `false` at the end.
+    fn next_line(&mut self) -> Result<bool, Error> {
+        self.skip_blank()?;
+        Ok(self.pos < self.text.len())
+    }
+
+    /// Steps over spaces, comments and line breaks.
+    fn skip_blank(&mut self) -> Result<(), Error> {
+        let mut more = true;
+        while more {
+            self.skip_space();
+            self.comment()?;
+            more = self.eat_newline();
+        }
+        Ok(())
+    }
+
+    fn comment(&mut self) -> Result<(), Error> {
+        if !self.at('#') {
+            return Ok(());
+        }
+        while self.pos < self.text.len() && !self.at_newline() {
+            if self.at_control() {
+                return Err(self.error_at(self.pos, "a comment can't have a control character other than tab"));
+            }
+            self.pos += 1;
+        }
+        Ok(())
+    }
+
+    fn at_newline(&self) -> bool {
+        self.at('\n') || (self.at('\r') && self.pos + 1 < self.text.len() && self.text[self.pos + 1] == 10)
+    }
+
+    /// Whether a control character other than tab comes next.
+    fn at_control(&self) -> bool {
+        if self.pos >= self.text.len() {
+            return false;
+        }
+        let byte = self.text[self.pos];
+        (byte < 32 && byte != 9) || byte == 127
+    }
+
+    fn end_line(&mut self) -> Result<(), Error> {
+        self.skip_space();
+        self.comment()?;
+        if self.pos < self.text.len() && !self.eat_newline() {
+            return Err(self.unexpected("the end of the line"));
+        }
+        Ok(())
+    }
+
+    /// Reads `[a.b]` or `[[a.b]]`, opens its table and gives its path.
+    fn header(&mut self, root: &mut Table) -> Result<Vec<string>, Error> {
+        self.pos += 1;
+        self.depth = 0;
+        let element = self.eat('[');
+        self.skip_space();
+        let start = self.pos;
+        let path = self.key_path()?;
+        if !self.eat(']') {
+            return Err(self.unexpected("`.` or `]` after a table name"));
+        }
+        if element && !self.eat(']') {
+            return Err(self.unexpected("`]]` to close `[[`"));
+        }
+        let opened = open(root, &path, 0, element);
+        self.accept(opened, start, &path)?;
+        Ok(path)
+    }
+
+    /// Reads a key such as `a."b c".d`, and the space after it.
+    fn key_path(&mut self) -> Result<Vec<string>, Error> {
+        let mut path: Vec<string> = Vec::new();
+        let mut more = true;
+        while more {
+            self.skip_space();
+            path.push(self.key()?);
+            self.skip_space();
+            more = self.eat('.');
+        }
+        self.check_depth(path.len())?;
+        Ok(path)
+    }
+
+    fn key(&mut self) -> Result<string, Error> {
+        if self.at('"') {
+            return self.basic();
+        }
+        if self.at('\'') {
+            return self.literal();
+        }
+        let start = self.pos;
+        while self.pos < self.text.len() && is_bare(self.text[self.pos]) {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(self.unexpected("a key"));
+        }
+        Ok(self.slice(start, self.pos))
+    }
+
+    /// Reads `= value`, for a value under `levels` more tables.
+    fn assigned(&mut self, levels: i64) -> Result<Value, Error> {
+        if !self.eat('=') {
+            return Err(self.unexpected("`.` or `=` after a key"));
+        }
+        self.skip_space();
+        self.depth += levels;
+        let value = self.value()?;
+        self.depth -= levels;
+        Ok(value)
+    }
+
+    /// Each level of nesting has this function and `array` or `inline_table`
+    /// on the stack, so the three hand the rest of the work to others and stay
+    /// small.
+    fn value(&mut self) -> Result<Value, Error> {
+        if self.at('[') {
+            return self.array();
+        }
+        if self.at('{') {
+            return self.inline_table();
+        }
+        self.scalar()
+    }
+
+    fn scalar(&mut self) -> Result<Value, Error> {
+        if self.eat_word("\"\"\"") {
+            return Ok(Value::String(self.long_basic()?));
+        }
+        if self.eat_word("'''") {
+            return Ok(Value::String(self.long_literal()?));
+        }
+        match self.peek() {
+            Some('"') => Ok(Value::String(self.basic()?)),
+            Some('\'') => Ok(Value::String(self.literal()?)),
+            _ => self.word(),
+        }
+    }
+
+    fn check_depth(&self, more: i64) -> Result<(), Error> {
+        if self.depth + more > MAX_DEPTH {
+            let limit = MAX_DEPTH.display();
+            return Err(self.error_at(self.pos, "a value can't be under more than " + limit + " tables and arrays"));
+        }
+        Ok(())
+    }
+
+    fn array(&mut self) -> Result<Value, Error> {
+        self.check_depth(1)?;
+        self.depth += 1;
+        self.pos += 1;
+        let mut items: Vec<Value> = Vec::new();
+        self.skip_blank()?;
+        while !self.eat(']') {
+            items.push(self.value()?);
+            self.end_element()?;
+        }
+        self.depth -= 1;
+        Ok(Value::Array(items))
+    }
+
+    fn end_element(&mut self) -> Result<(), Error> {
+        self.skip_blank()?;
+        if !self.eat(',') && !self.at(']') {
+            return Err(self.unexpected("`,` or `]` after an array element"));
+        }
+        self.skip_blank()
+    }
+
+    fn inline_table(&mut self) -> Result<Value, Error> {
+        self.pos += 1;
+        let mut table = Table::new();
+        self.skip_space();
+        let mut more = !self.eat('}');
+        while more {
+            self.skip_space();
+            let start = self.pos;
+            let path = self.key_path()?;
+            let value = self.assigned(path.len())?;
+            self.accept(add(&mut table, &path, 0, value), start, &path)?;
+            more = self.next_entry()?;
+        }
+        Ok(Value::Table(table))
+    }
+
+    /// Steps over the `,` or the `}` after a value in an inline table, and
+    /// says whether another entry follows.
+    fn next_entry(&mut self) -> Result<bool, Error> {
+        self.skip_space();
+        if self.eat(',') {
+            return Ok(true);
+        }
+        if !self.eat('}') {
+            return Err(self.unexpected("`,` or `}` after a value in an inline table, which must fit on one line"));
+        }
+        Ok(false)
+    }
+
+    /// Reads a value that is not in quotes or brackets: a boolean, a number
+    /// or a date.
+    fn word(&mut self) -> Result<Value, Error> {
+        let start = self.pos;
+        while self.pos < self.text.len() && is_word(self.text[self.pos]) {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(self.unexpected("a value"));
+        }
+        // A space may stand between a date and its time.
+        if is_date(&self.text, start, self.pos) && self.at(' ') && self.pos + 1 < self.text.len()
+            && is_digit(self.text[self.pos + 1]) {
+            self.pos += 1;
+            while self.pos < self.text.len() && is_word(self.text[self.pos]) {
+                self.pos += 1;
+            }
+        }
+        let text = self.slice(start, self.pos);
+        if text == "true" {
+            return Ok(Value::Bool(true));
+        }
+        if text == "false" {
+            return Ok(Value::Bool(false));
+        }
+        let bytes = text.as_bytes();
+        if is_datetime(&bytes) {
+            return Ok(Value::Datetime(text));
+        }
+        match read_number(&bytes) {
+            Number::Int(n) => Ok(Value::Int(n)),
+            Number::Float(x) => Ok(Value::Float(x)),
+            Number::TooLarge => Err(self.error_at(start, "`" + text + "` does not fit in a 64-bit number")),
+            Number::Invalid => {
+                let message = "`" + text + "` is not a value; a string needs quotes";
+                Err(self.error_at(start, message))
+            }
+        }
+    }
+
+    /// Reads a one-line string with escapes.
+    fn basic(&mut self) -> Result<string, Error> {
+        let open = self.pos;
+        self.pos += 1;
+        let mut out = StringBuf::new();
+        let mut start = self.pos;
+        while !self.at('"') {
+            self.check_in_line(open)?;
+            if self.at('\\') {
+                out.push_str(self.slice(start, self.pos));
+                out.push_str(self.escape()?);
+                start = self.pos;
+            } else {
+                self.pos += 1;
+            }
+        }
+        out.push_str(self.slice(start, self.pos));
+        self.pos += 1;
+        Ok(out.to_string())
+    }
+
+    /// Reads a one-line string in single quotes, which has no escapes.
+    fn literal(&mut self) -> Result<string, Error> {
+        let open = self.pos;
+        self.pos += 1;
+        let start = self.pos;
+        while !self.at('\'') {
+            self.check_in_line(open)?;
+            self.pos += 1;
+        }
+        self.pos += 1;
+        Ok(self.slice(start, self.pos - 1))
+    }
+
+    fn check_in_line(&self, open: i64) -> Result<(), Error> {
+        if self.pos >= self.text.len() || self.at_newline() {
+            return Err(self.error_at(open, "this string is not closed on its line"));
+        }
+        self.check_in_string(open)
+    }
+
+    fn check_in_string(&self, open: i64) -> Result<(), Error> {
+        if self.pos >= self.text.len() {
+            return Err(self.error_at(open, "this string is never closed"));
+        }
+        if self.at_control() && !self.at_newline() {
+            return Err(self.error_at(self.pos, "a string can't have a control character other than tab"));
+        }
+        Ok(())
+    }
+
+    /// Reads the rest of a string that `"""` opened.
+    fn long_basic(&mut self) -> Result<string, Error> {
+        let open = self.pos - 3;
+        self.eat_newline();
+        let mut out = StringBuf::new();
+        let mut start = self.pos;
+        while !self.closes('"') {
+            self.check_in_string(open)?;
+            if self.at('\\') {
+                out.push_str(self.slice(start, self.pos));
+                if !self.line_continuation() {
+                    out.push_str(self.escape()?);
+                }
+                start = self.pos;
+            } else if !self.eat_newline() {
+                self.pos += 1;
+            }
+        }
+        out.push_str(self.slice(start, self.pos));
+        self.pos += 3;
+        Ok(out.to_string())
+    }
+
+    /// Reads the rest of a string that `'''` opened.
+    fn long_literal(&mut self) -> Result<string, Error> {
+        let open = self.pos - 3;
+        self.eat_newline();
+        let start = self.pos;
+        while !self.closes('\'') {
+            self.check_in_string(open)?;
+            if !self.eat_newline() {
+                self.pos += 1;
+            }
+        }
+        self.pos += 3;
+        Ok(self.slice(start, self.pos - 3))
+    }
+
+    /// Whether the three quotes that end a string come next. Up to two more
+    /// may stand before them, and belong to the string.
+    fn closes(&self, mark: char) -> bool {
+        let quotes = self.run(mark);
+        quotes == 3 || quotes > 5
+    }
+
+    /// How many times `mark` comes next in a row.
+    fn run(&self, mark: char) -> i64 {
+        let mut end = self.pos;
+        while end < self.text.len() && self.text[end] as char == mark {
+            end += 1;
+        }
+        end - self.pos
+    }
+
+    /// Steps over a backslash that ends its line, with every space and line
+    /// break after it. `false`, without moving, for any other backslash.
+    fn line_continuation(&mut self) -> bool {
+        let start = self.pos;
+        self.pos += 1;
+        self.skip_space();
+        if !self.eat_newline() {
+            self.pos = start;
+            return false;
+        }
+        while self.eat_newline() || self.at(' ') || self.at('\t') {
+            self.skip_space();
+        }
+        true
+    }
+
+    fn escape(&mut self) -> Result<string, Error> {
+        let start = self.pos;
+        self.pos += 1;
+        let c = match self.peek() {
+            Some(c) => c,
+            None => return Err(self.unexpected("an escape")),
+        };
+        self.pos += 1;
+        match c {
+            '"' => Ok("\""),
+            '\\' => Ok("\\"),
+            'n' => Ok("\n"),
+            'r' => Ok("\r"),
+            't' => Ok("\t"),
+            'b' => Ok(character(8)),
+            'f' => Ok(character(12)),
+            'u' => self.unicode(start, 4),
+            'U' => self.unicode(start, 8),
+            _ => {
+                let message = "unknown escape; TOML has \\\" \\\\ \\b \\f \\n \\r \\t, \\uXXXX and \\UXXXXXXXX (for text as it is, use single quotes)";
+                Err(self.error_at(start, message))
+            }
+        }
+    }
+
+    fn unicode(&mut self, start: i64, digits: i64) -> Result<string, Error> {
+        let mut code: i64 = 0;
+        for _ in 0..digits {
+            let digit = match self.peek() {
+                Some(c) => hex_digit(c),
+                None => -1,
+            };
+            if digit < 0 {
+                return Err(self.unexpected(digits.display() + " hexadecimal digits in this escape"));
+            }
+            code = code * 16 + digit;
+            self.pos += 1;
+        }
+        if code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) {
+            return Err(self.error_at(start, "this escape is not a Unicode character"));
+        }
+        Ok(character(code))
+    }
+}
+
+/// `a.b` for the keys of `path` up to `last`.
+fn path_text(path: &Vec<string>, last: i64) -> string {
+    let mut out = StringBuf::new();
+    for i in 0..last + 1 {
+        if i > 0 {
+            out.push('.');
+        }
+        write_key(&mut out, &path[i]);
+    }
+    out.to_string()
+}
+
+fn is_digit(byte: u8) -> bool {
+    byte >= 48 && byte <= 57
+}
+
+/// Whether a key may have this byte without quotes.
+fn is_bare(byte: u8) -> bool {
+    match byte as char {
+        'a'..='z' => true,
+        'A'..='Z' => true,
+        '0'..='9' => true,
+        '-' => true,
+        '_' => true,
+        _ => false,
+    }
+}
+
+/// Whether a boolean, a number or a date may have this byte.
+fn is_word(byte: u8) -> bool {
+    is_bare(byte) || byte == 43 || byte == 46 || byte == 58
+}
+
+/// The number that `text[at..at + len]` spells in digits, or -1.
+fn digits_at(text: &[]u8, at: i64, len: i64) -> i64 {
+    if at + len > text.len() {
+        return -1;
+    }
+    let mut value: i64 = 0;
+    for i in at..at + len {
+        if !is_digit(text[i]) {
+            return -1;
+        }
+        value = value * 10 + ((text[i] - 48) as i64);
+    }
+    value
+}
+
+fn char_at(text: &[]u8, at: i64, wanted: char) -> bool {
+    at < text.len() && text[at] as char == wanted
+}
+
+/// Whether `text[start..end]` is a date, as in `2026-12-30`.
+fn is_date(text: &[]u8, start: i64, end: i64) -> bool {
+    if end - start != 10 || !char_at(text, start + 4, '-') || !char_at(text, start + 7, '-') {
+        return false;
+    }
+    let year = digits_at(text, start, 4);
+    let month = digits_at(text, start + 5, 2);
+    let day = digits_at(text, start + 8, 2);
+    year >= 0 && month >= 1 && month <= 12 && day >= 1 && day <= days_in(year, month)
+}
+
+fn days_in(year: i64, month: i64) -> i64 {
+    match month {
+        2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 },
+        4 => 30,
+        6 => 30,
+        9 => 30,
+        11 => 30,
+        _ => 31,
+    }
+}
+
+/// Whether `text` is a date, a time, or a date and a time with or without an
+/// offset from UTC.
+fn is_datetime(text: &[]u8) -> bool {
+    let len = text.len();
+    if is_date(text, 0, len) {
+        return true;
+    }
+    if len < 11 || !is_date(text, 0, 10) {
+        return time_end(text, 0) == len;
+    }
+    if !char_at(text, 10, 'T') && !char_at(text, 10, 't') && !char_at(text, 10, ' ') {
+        return false;
+    }
+    let end = time_end(text, 11);
+    if end < 0 || end == len {
+        return end == len;
+    }
+    if char_at(text, end, 'Z') || char_at(text, end, 'z') {
+        return end + 1 == len;
+    }
+    (char_at(text, end, '+') || char_at(text, end, '-')) && end + 6 == len && is_clock(text, end + 1)
+}
+
+/// Whether `HH:MM` stands at `at`.
+fn is_clock(text: &[]u8, at: i64) -> bool {
+    let hour = digits_at(text, at, 2);
+    let minute = digits_at(text, at + 3, 2);
+    char_at(text, at + 2, ':') && hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59
+}
+
+/// Where the time `HH:MM:SS`, with or without a fraction, at `at` ends; -1
+/// when there is none. A second may be 60, for a leap second.
+fn time_end(text: &[]u8, at: i64) -> i64 {
+    let second = digits_at(text, at + 6, 2);
+    if !is_clock(text, at) || !char_at(text, at + 5, ':') || second < 0 || second > 60 {
+        return -1;
+    }
+    let mut end = at + 8;
+    if !char_at(text, end, '.') {
+        return end;
+    }
+    end += 1;
+    let start = end;
+    while end < text.len() && is_digit(text[end]) {
+        end += 1;
+    }
+    if end == start { -1 } else { end }
+}
+
+enum Number {
+    Int(i64),
+    Float(f64),
+    TooLarge,
+    Invalid,
+}
+
+fn read_number(text: &[]u8) -> Number {
+    let signed = char_at(text, 0, '+') || char_at(text, 0, '-');
+    let negative = char_at(text, 0, '-');
+    let start = if signed { 1 } else { 0 };
+    if !signed && char_at(text, 0, '0') && text.len() > 1 {
+        match text[1] as char {
+            'x' => return read_radix(text, 16),
+            'o' => return read_radix(text, 8),
+            'b' => return read_radix(text, 2),
+            _ => {}
+        }
+    }
+    let word = plain(text, start, text.len());
+    if text.len() == start + 3 && (word == "inf" || word == "nan") {
+        let x = word.parse_float().unwrap();
+        return Number::Float(if negative { -x } else { x });
+    }
+    let whole = digits_end(text, start);
+    if whole < 0 || (char_at(text, start, '0') && whole > start + 1) {
+        return Number::Invalid;
+    }
+    if whole == text.len() {
+        return match plain(text, 0, whole).parse_int() {
+            Some(n) => Number::Int(n),
+            None => Number::TooLarge,
+        };
+    }
+    let mut end = whole;
+    if char_at(text, end, '.') {
+        end = digits_end(text, end + 1);
+        if end < 0 {
+            return Number::Invalid;
+        }
+    }
+    if char_at(text, end, 'e') || char_at(text, end, 'E') {
+        let sign = char_at(text, end + 1, '+') || char_at(text, end + 1, '-');
+        end = digits_end(text, if sign { end + 2 } else { end + 1 });
+    }
+    if end != text.len() {
+        return Number::Invalid;
+    }
+    match plain(text, 0, end).parse_float() {
+        Some(x) => if x - x == 0.0 { Number::Float(x) } else { Number::TooLarge },
+        None => Number::Invalid,
+    }
+}
+
+/// Where the digits at `at` end, or -1 when there are none or a `_` does not
+/// stand between two of them.
+fn digits_end(text: &[]u8, at: i64) -> i64 {
+    let mut end = at;
+    while end < text.len() && (is_digit(text[end]) || char_at(text, end, '_')) {
+        if char_at(text, end, '_') && (end == at || digits_at(text, end + 1, 1) < 0) {
+            return -1;
+        }
+        end += 1;
+    }
+    if end == at { -1 } else { end }
+}
+
+/// Reads the number after `0x`, `0o` or `0b`.
+fn read_radix(text: &[]u8, radix: i64) -> Number {
+    let mut value: i64 = 0;
+    let mut after_digit = false;
+    for i in 2..text.len() {
+        if char_at(text, i, '_') {
+            if !after_digit {
+                return Number::Invalid;
+            }
+            after_digit = false;
+        } else {
+            let digit = hex_digit(text[i] as char);
+            if digit < 0 || digit >= radix {
+                return Number::Invalid;
+            }
+            if value > (0x7FFFFFFFFFFFFFFF - digit) / radix {
+                return Number::TooLarge;
+            }
+            value = value * radix + digit;
+            after_digit = true;
+        }
+    }
+    if after_digit { Number::Int(value) } else { Number::Invalid }
+}
+
+/// `text[start..end]` without its underscores.
+fn plain(text: &[]u8, start: i64, end: i64) -> string {
+    let mut out = StringBuf::new();
+    for i in start..end {
+        if text[i] != 95 {
+            out.push(text[i] as char);
+        }
+    }
+    out.to_string()
+}
+
+fn hex_digit(c: char) -> i64 {
+    let code = c as i64;
+    match c {
+        '0'..='9' => code - 48,
+        'a'..='f' => code - 87,
+        'A'..='F' => code - 55,
+        _ => -1,
+    }
+}
+
+/// The character with the code point `code`, which must not be a surrogate.
+fn character(code: i64) -> string {
+    let mut bytes: []u8 = slice_of_zeros<u8>(4);
+    let mut len = 1;
+    if code < 0x80 {
+        bytes[0] = code as u8;
+    } else if code < 0x800 {
+        bytes[0] = (0xC0 | (code >> 6)) as u8;
+        len = 2;
+    } else if code < 0x10000 {
+        bytes[0] = (0xE0 | (code >> 12)) as u8;
+        len = 3;
+    } else {
+        bytes[0] = (0xF0 | (code >> 18)) as u8;
+        len = 4;
+    }
+    for i in 1..len {
+        bytes[i] = (0x80 | ((code >> (6 * (len - 1 - i))) & 0x3F)) as u8;
+    }
+    match string_from_bytes(&bytes, 0, len) {
+        Some(text) => text,
+        None => panic("json: not a code point"),
+    }
+}
+
+fn push_slice(out: &mut StringBuf, bytes: &[]u8, start: i64, end: i64) {
+    match string_from_bytes(bytes, start, end) {
+        Some(text) => out.push_str(text),
+        None => panic("json: a slice cuts a character"),
+    }
+}
+
+/// Writes the entries of `table`, whose own header is `path`.
+fn write_table(out: &mut StringBuf, table: &Table, path: &string) {
+    for entry in table.entries() {
+        if !has_header(&entry.value) {
+            write_key(out, &entry.key);
+            out.push_str(" = ");
+            write_value(out, &entry.value);
+            out.push('\n');
+        }
+    }
+    for entry in table.entries() {
+        if has_header(&entry.value) {
+            let mut name = StringBuf::new();
+            if *path != "" {
+                name.push_str(*path + ".");
+            }
+            write_key(&mut name, &entry.key);
+            write_section(out, &entry.value, &name.to_string());
+        }
+    }
+}
+
+/// Whether `value` is written under a `[header]`: a table, or an array that
+/// has tables and nothing else.
+fn has_header(value: &Value) -> bool {
+    match value {
+        Value::Table(_) => true,
+        Value::Array(items) => {
+            for item in items {
+                match item {
+                    Value::Table(_) => {}
+                    _ => return false,
+                }
+            }
+            items.len() > 0
+        }
+        _ => false,
+    }
+}
+
+fn write_section(out: &mut StringBuf, value: &Value, path: &string) {
+    match value {
+        Value::Table(table) => {
+            if needs_header(table) {
+                write_header(out, "[" + *path + "]");
+            }
+            write_table(out, table, path);
+        }
+        Value::Array(items) => {
+            for item in items {
+                write_header(out, "[[" + *path + "]]");
+                match item {
+                    Value::Table(table) => write_table(out, table, path),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `[a]` is left out when `[a.b]` says that `a` is there.
+fn needs_header(table: &Table) -> bool {
+    for entry in table.entries() {
+        if !has_header(&entry.value) {
+            return true;
+        }
+    }
+    table.len() == 0
+}
+
+fn write_header(out: &mut StringBuf, header: string) {
+    if out.len() > 0 {
+        out.push('\n');
+    }
+    out.push_str(header);
+    out.push('\n');
+}
+
+fn write_key(out: &mut StringBuf, key: &string) {
+    let bytes = key.as_bytes();
+    for i in 0..bytes.len() {
+        if !is_bare(bytes[i]) {
+            write_string(out, key);
+            return;
+        }
+    }
+    if bytes.len() == 0 {
+        out.push_str("\"\"");
+    } else {
+        out.push_str(key.clone());
+    }
+}
+
+fn write_value(out: &mut StringBuf, value: &Value) {
+    match value {
+        Value::String(s) => write_string(out, s),
+        Value::Int(n) => out.push_str(n.display()),
+        Value::Float(x) => out.push_str(float_text(*x)),
+        Value::Bool(b) => out.push_str(b.display()),
+        Value::Datetime(s) => out.push_str(s.clone()),
+        Value::Array(items) => {
+            out.push('[');
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_value(out, &items[i]);
+            }
+            out.push(']');
+        }
+        Value::Table(table) => write_inline_table(out, table),
+    }
+}
+
+fn write_inline_table(out: &mut StringBuf, table: &Table) {
+    let entries = table.entries();
+    out.push('{');
+    for i in 0..entries.len() {
+        out.push_str(if i > 0 { ", " } else { " " });
+        write_key(out, &entries[i].key);
+        out.push_str(" = ");
+        write_value(out, &entries[i].value);
+    }
+    out.push_str(if entries.len() > 0 { " }" } else { "}" });
+}
+
+fn write_string(out: &mut StringBuf, text: &string) {
+    let bytes = text.as_bytes();
+    out.push('"');
+    let mut start = 0;
+    for i in 0..bytes.len() {
+        let byte = bytes[i];
+        if byte < 32 || byte == 34 || byte == 92 || byte == 127 {
+            push_slice(out, &bytes, start, i);
+            out.push_str(escaped(byte));
+            start = i + 1;
+        }
+    }
+    push_slice(out, &bytes, start, bytes.len());
+    out.push('"');
+}
+
+fn escaped(byte: u8) -> string {
+    match byte {
+        8 => "\\b",
+        9 => "\\t",
+        10 => "\\n",
+        12 => "\\f",
+        13 => "\\r",
+        34 => "\\\"",
+        92 => "\\\\",
+        _ => "\\u00" + hex_character((byte / 16) as i64) + hex_character((byte % 16) as i64),
+    }
+}
+
+fn hex_character(digit: i64) -> string {
+    character(if digit < 10 { 48 + digit } else { 87 + digit })
+}
+
+/// The shortest decimal that reads back as `x`, always with a `.` or an
+/// exponent so that it reads back as a float.
+fn float_text(x: f64) -> string {
+    if x != x {
+        return "nan";
+    }
+    if x - x != 0.0 {
+        return if x < 0.0 { "-inf" } else { "inf" };
+    }
+    let text = x.display();
+    if text.contains(&".") || text.contains(&"e") { text } else { text + ".0" }
+}

@@ -1,0 +1,145 @@
+use toml;
+use stdlib::string;
+use stdlib::test;
+
+fn read(text: string) -> toml::Table {
+    match toml::parse(&text) {
+        Ok(table) => table,
+        Err(error) => panic(text + ": " + error.display()),
+    }
+}
+
+/// The error `text` gives, as `<line>:<column>: <message>`.
+fn error_of(text: string) -> string {
+    match toml::parse(&text) {
+        Ok(_) => "no error",
+        Err(error) => error.display(),
+    }
+}
+
+fn check_error(text: string, expected: string) {
+    test::assert_eq(error_of(text), expected);
+}
+
+/// `text` read and written back.
+fn rewritten(text: string) -> string {
+    read(text).to_string()
+}
+
+/// The string that the value `text` writes.
+fn string_value(text: string) -> string {
+    read("a = " + text).get(&"a").unwrap().as_string().unwrap().clone()
+}
+
+/// `piece` written `times` times.
+fn repeated(piece: string, times: i64) -> string {
+    let mut out = StringBuf::new();
+    for _ in 0..times {
+        out.push_str(piece.clone());
+    }
+    out.to_string()
+}
+
+#[test]
+fn a_manifest_is_read() {
+    let manifest = read("# the app\nmodule = \"example.com/app\"\n\n[dependencies]\n\"example.com/json\" = \"v1.0.0\"\n\"example.com/dev\" = { branch = \"main\" } # moving\n");
+    test::assert_eq(manifest.get(&"module").unwrap().as_string().unwrap().clone(), "example.com/app");
+    let deps = manifest.get(&"dependencies").unwrap();
+    test::assert_eq(deps.get(&"example.com/json").unwrap().as_string().unwrap().clone(), "v1.0.0");
+    let source = deps.get(&"example.com/dev").unwrap();
+    test::assert_eq(source.get(&"branch").unwrap().as_string().unwrap().clone(), "main");
+    test::assert_true(source.get(&"rev").is_none());
+    test::assert_true(manifest.get(&"module").unwrap().as_int().is_none());
+}
+
+#[test]
+fn numbers_are_read() {
+    test::assert_eq(rewritten("a = [+1_000, -17, 0xDEAD_beef, 0o755, 0b1101, -9223372036854775808]"), "a = [1000, -17, 3735928559, 493, 13, -9223372036854775808]\n");
+    test::assert_eq(rewritten("a = [1.0, -0.01, 5e+2, 6.626e-34, 9_2.5, inf, -inf, nan]"), "a = [1.0, -0.01, 500.0, 6.626e-34, 92.5, inf, -inf, nan]\n");
+}
+
+#[test]
+fn strings_are_read() {
+    test::assert_eq(string_value("\"tab\\t \\\"q\\\" \\u00e9 \\U0001F600\""), "tab\t \"q\" é 😀");
+    test::assert_eq(string_value("'C:\\dir'"), "C:\\dir");
+    test::assert_eq(string_value("\"\"\"\none \\\n   two\n\"three\"\"\"\""), "one two\n\"three\"");
+    test::assert_eq(string_value("'''\n'a' \\\n'''"), "'a' \\\n");
+}
+
+#[test]
+fn dates_and_times_are_checked_and_kept() {
+    let text = "a = [2026-12-30, 07:32:00.5, 2026-12-30T07:32:00, 2026-12-30 07:32:00-03:00]\n";
+    test::assert_eq(rewritten(text.clone()), text);
+    test::assert_true(toml::parse(&"a = 2024-02-29").is_ok());
+    test::assert_true(toml::parse(&"a = 2026-02-29").is_err());
+    test::assert_true(toml::parse(&"a = 24:00:00").is_err());
+}
+
+#[test]
+fn keys_keep_their_order() {
+    test::assert_eq(rewritten("z = 1\na = 2\n[t]\ny = 3\nb = 4\n"), "z = 1\na = 2\n\n[t]\ny = 3\nb = 4\n");
+}
+
+#[test]
+fn headers_and_dotted_keys_make_tables() {
+    let text = "a.b = 1\na.\"c d\" = 2\n[x.y]\nk = 3\n[x]\nk = 4\n[[item]]\nid = 1\n[[item]]\nid = 2\n[item.more]\nz = []\n";
+    let expected = "[a]\nb = 1\n\"c d\" = 2\n\n[x]\nk = 4\n\n[x.y]\nk = 3\n\n[[item]]\nid = 1\n\n[[item]]\nid = 2\n\n[item.more]\nz = []\n";
+    test::assert_eq(rewritten(text), expected);
+}
+
+#[test]
+fn a_built_table_is_written() {
+    let mut dep = toml::Table::new();
+    dep.insert("branch", toml::Value::String("a \"b\"\n"));
+    let mut mixed: Vec<toml::Value> = Vec::new();
+    mixed.push(toml::Value::Table(dep.clone()));
+    mixed.push(toml::Value::Bool(true));
+    let mut root = toml::Table::new();
+    root.insert("dep", toml::Value::Table(dep));
+    root.insert("mixed", toml::Value::Array(mixed));
+    root.insert("empty key", toml::Value::Table(toml::Table::new()));
+    root.insert("dep", toml::Value::Int(1));
+    let text = root.to_string();
+    test::assert_eq(text.clone(), "dep = 1\nmixed = [{ branch = \"a \\\"b\\\"\\n\" }, true]\n\n[\"empty key\"]\n");
+    test::assert_true(read(text) == root);
+}
+
+#[test]
+fn equality_ignores_the_order_of_keys_only() {
+    test::assert_true(read("a = 1\nb = [2]") == read("b = [2]\na = 1"));
+    test::assert_false(read("a = 1") == read("a = 1.0"));
+    test::assert_false(read("a = [1, 2]") == read("a = [2, 1]"));
+}
+
+#[test]
+fn errors_say_where_and_why() {
+    check_error("a = 1\nb = hello", "2:5: `hello` is not a value; a string needs quotes");
+    check_error("a 1", "1:3: expected `.` or `=` after a key, found `1`");
+    check_error("a =\nb = 1", "1:4: expected a value, found the end of the line");
+    check_error("a = \"é\" b", "1:9: expected the end of the line, found `b`");
+    check_error("a = \"x", "1:5: this string is not closed on its line");
+    check_error("a = [1 2]", "1:8: expected `,` or `]` after an array element, found `2`");
+    check_error("[a\nb = 1", "1:3: expected `.` or `]` after a table name, found the end of the line");
+    check_error("a = 9223372036854775808", "1:5: `9223372036854775808` does not fit in a 64-bit number");
+}
+
+#[test]
+fn a_key_is_defined_once() {
+    check_error("a = 1\n\"a\" = 2", "2:1: `a` is already defined");
+    check_error("[a]\n[b]\n[a]", "3:2: `a` is already defined");
+    check_error("a.b = 1\n[a]", "2:2: `a` is already defined");
+    check_error("a = { b = 1 }\na.c = 2", "2:1: `a` is already defined, and nothing can be added to it here");
+    check_error("a = 1\n[a.b]", "2:2: `a` is already defined, and nothing can be added to it here");
+    check_error("a = []\n[[a]]", "2:3: `a` is already defined");
+}
+
+#[test]
+fn depth_has_a_limit() {
+    let message = "a value can't be under more than 64 tables and arrays";
+    test::assert_true(toml::parse(&("a = " + repeated("[", 63) + repeated("]", 63))).is_ok());
+    check_error("a = " + repeated("[", 64) + repeated("]", 64), "1:68: " + message);
+    test::assert_true(toml::parse(&("a = " + repeated("{a=", 63) + "1" + repeated("}", 63))).is_ok());
+    test::assert_true(toml::parse(&("a = " + repeated("{a=", 64) + "1" + repeated("}", 64))).is_err());
+    check_error("[a" + repeated(".a", 64) + "]", "1:131: " + message);
+    check_error("[a]\na" + repeated(".a", 63) + " = 1", "2:129: " + message);
+}
